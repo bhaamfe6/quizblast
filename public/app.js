@@ -28,6 +28,14 @@
   let lastKey = '';
   let seenPlayers = new Set();
   let buzzedFor = -1, lastTickSec = -1, lastPhase = null;
+  let pz = null;             // the mounted Puzzle Race puzzle on a player's phone
+  let pzSent = 0, pzTimer = null;
+  const STYLE_INFO = {
+    classic: { emoji: '❓', name: 'Classic Quiz', t: 'Multiple choice. Everyone races to answer first.' },
+    board: { emoji: '🟪', name: 'Tile Board', t: 'Pick tiles worth 100 to 500 points from a category board.' },
+    race: { emoji: '🧩', name: 'Puzzle Race', t: 'Drop, slide and drag tile puzzles: 4 → 6 → 8 → 12 tiles.' },
+  };
+  const KIND_INFO = { mix: '🔀 Mix it up', drop: '⬇️ Drop', slide: '↔️ Slide', drag: '✋ Drag' };
   const profile = ls.get('qb-profile', { name: '', avatar: IDS[Math.floor(Math.random() * IDS.length)], color: COLORS[Math.floor(Math.random() * COLORS.length)] });
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -64,7 +72,8 @@
     const key = s.phase + ':' + s.qIndex;
     if (prev && prev.phase === s.phase && prev.qIndex === s.qIndex) return;
     if (s.phase === 'countdown') { Sound.play('whoosh'); }
-    if (s.phase === 'question') { if (me) me = { ...me, answer: null }; Sound.play('go'); Sound.duck(false); buzzedFor = -1; lastTickSec = -1; }
+    if (s.phase === 'question' || s.phase === 'puzzle') { if (me) me = { ...me, answer: null, solved: false }; Sound.play('go'); Sound.duck(false); buzzedFor = -1; lastTickSec = -1; }
+    if (s.phase === 'board') Sound.play('whoosh');
     if (s.phase === 'reveal') {
       if (s.lastResults?.timeUp && buzzedFor !== s.qIndex) { Sound.play('buzzer'); buzzedFor = s.qIndex; }
       if (role === 'player') {
@@ -81,8 +90,8 @@
 
   // ---------- Timer loop
   function timerLoop() {
-    if (state && state.phase === 'question' && state.deadline) {
-      const total = state.settings.timer * 1000;
+    if (state && (state.phase === 'question' || state.phase === 'puzzle') && state.deadline) {
+      const total = state.timeTotal || state.settings.timer * 1000;
       const left = Math.max(0, state.deadline - now());
       const secs = Math.ceil(left / 1000);
       const frac = left / total;
@@ -122,6 +131,14 @@
     const fresh = key !== lastKey;
     lastKey = key;
     if (state.phase === 'countdown' && fresh) countStart = Date.now();
+    // Puzzle Race: keep the puzzle on the phone mounted while other players' progress streams in
+    if (role === 'player' && state.phase === 'puzzle') {
+      if (!fresh && pz && document.getElementById('pz-root')) return updatePuzzleStatus(state);
+      $main.innerHTML = `<div class="fresh">${playerPuzzle(state)}</div>`;
+      mountPuzzle(state);
+      return;
+    }
+    if (pz) { pz.destroy(); pz = null; }
     const html = role === 'host' ? hostView(state) : playerView(state);
     $main.innerHTML = `<div class="${fresh ? 'fresh' : ''}">${html}</div>`;
     if (role === 'host' && state.phase === 'lobby') drawQR();
@@ -144,7 +161,8 @@
       <section class="hero">
         <h1>Trivia night, <span>anywhere.</span></h1>
         <p style="font-size:18px;max-width:640px;margin:10px auto 0">Host a live quiz on the big screen or a video call. Players join on their phones with a room code, pick a character and race to answer first.</p>
-        <div class="mode-pills">${(modes.length ? modes : [{ emoji: '💼', name: 'Office Ice Breaker' }, { emoji: '🎈', name: 'Family Fun' }, { emoji: '🍸', name: 'Adult Game Night' }]).map((m) => `<span class="pill">${m.emoji} ${esc(m.name)}</span>`).join('')}</div>
+        <div class="mode-pills">${Object.values(STYLE_INFO).map((m) => `<span class="pill">${m.emoji} ${m.name}</span>`).join('')}</div>
+        <div class="mode-pills">${modes.map((m) => `<span class="pill">${m.emoji} ${esc(m.name)}</span>`).join('')}</div>
       </section>
       <section class="grid2 home-cards">
         <div class="card">
@@ -165,7 +183,7 @@
         <b>1 point</b> for every correct answer, plus a speed bonus for the order you got it right:
         <b>1st +5</b>, <b>2nd +4</b>, <b>3rd +3</b>, <b>4th +2</b>, <b>5th +1</b>. Answers lock in as soon as you tap, so choose wisely!
       </section>
-      <div class="footer">Up to 20 players per room · Solo or team mode · 600 original questions</div>`;
+      <div class="footer">Up to 20 players per room · Solo or team mode · Classic quiz, Tile Board and Puzzle Race</div>`;
   }
 
   function renderJoin() {
@@ -225,6 +243,8 @@
   function hostView(s) {
     if (s.phase === 'lobby') return hostLobby(s);
     if (s.phase === 'countdown') return countdownView(s);
+    if (s.phase === 'board') return boardView(s, true);
+    if (s.phase === 'puzzle' || (s.phase === 'reveal' && s.puzzle)) return hostPuzzle(s);
     if (s.phase === 'question' || s.phase === 'reveal') return hostQuestion(s);
     if (s.phase === 'final') return finalView(s, true);
     return '';
@@ -239,18 +259,51 @@
     const playersHtml = st.teamMode
       ? `<div class="teams">${s.teams.map((t) => `<div class="team-col" style="--c:${t.color}"><div class="tn"><span>${esc(t.name)}</span><span>${t.members}</span></div><div class="players">${s.players.filter((p) => p.team === t.id).map((p) => playerChip(p, true)).join('') || '<div class="empty">No one yet</div>'}</div></div>`).join('')}</div><p class="small">Tip: click a player to move them to another team.</p>`
       : `<div class="players">${s.players.map((p) => playerChip(p)).join('') || '<div class="empty">Waiting for players to join…</div>'}</div>`;
+    const style = st.style || 'classic';
+    const seg = (action, opts, cur) => `<div class="seg">${opts.map(([v, label]) => `<button class="${cur === v ? 'sel' : ''}" data-action="${action}" data-v="${v}">${label}</button>`).join('')}</div>`;
+    const cantStart = style === 'race' ? false : style === 'board' ? st.categories.length < 2 : short || !st.categories.length;
+    let steps;
+    if (style === 'race') {
+      steps = `
+          <h3 style="margin-top:20px">2 · Tile moves</h3>
+          ${seg('set-race-kind', Object.entries(KIND_INFO), st.raceKind)}
+          <p class="small">${st.raceKind === 'mix' ? 'Levels rotate between drop, slide and drag puzzles.' : esc(Puzzle.KIND_HELP[st.raceKind])}</p>
+          <div class="grid2" style="margin-top:14px">
+            <div><h3>3 · Levels</h3>${seg('set-race-levels', [[4, '4 levels'], [8, '8 levels'], [12, '12 levels']], st.raceLevels)}<p class="small">Puzzles grow from 4 to 6 to 8 to 12 tiles as levels go on.</p></div>
+            <div><h3>4 · Pictures</h3>${seg('set-race-theme', [['everyday', '🦁 Everyday'], ['holiday', '🎄 Holiday']], st.raceTheme)}</div>
+          </div>
+          <h3 style="margin-top:14px">5 · Time limit</h3>
+          ${seg('set-race-timer', [['auto', 'Auto (30s to 3 min)'], ['off', 'Off']], st.raceTimer)}
+          <p class="small" style="margin-top:12px">Everyone gets the same scrambled puzzle. 1 point for solving, plus a speed bonus for the first 5 finishers.</p>`;
+    } else {
+      const catsHtml = `
+          <div class="row between" style="margin-top:20px"><h3 style="margin:0">3 · Categories</h3><span class="small"><button class="link-btn" data-action="cats-all">All</button> · <button class="link-btn" data-action="cats-none">None</button></span></div>
+          <div class="cats" style="margin-top:10px">${mode.categories.map((c) => `<button class="cat ${st.categories.includes(c.id) ? 'sel' : ''}" data-action="toggle-cat" data-id="${c.id}"><span>${c.emoji}</span>${esc(c.name)}<span class="chk">${st.categories.includes(c.id) ? '✓' : ''}</span></button>`).join('')}</div>`;
+      const timerHtml = (n) => `<div><h3>${n} · Timer</h3><div class="seg">${[0, 10, 15, 20, 30, 45].map((t) => `<button class="${st.timer === t ? 'sel' : ''}" data-action="set-timer" data-n="${t}">${t ? t + 's' : 'Off'}</button>`).join('')}</div></div>`;
+      steps = `
+          <h3 style="margin-top:20px">2 · Question pack</h3>
+          <div class="mode-cards">${modes.map((m) => `<button class="mode-card ${m.id === st.mode ? 'sel' : ''}" data-action="set-mode" data-mode="${m.id}"><div class="e">${m.emoji}</div><div class="n">${esc(m.name)}</div><div class="t">${esc(m.tagline)}</div></button>`).join('')}</div>
+          ${catsHtml}`;
+      if (style === 'board') {
+        const cols = Math.min(6, st.categories.length);
+        steps += `
+          <div class="grid2" style="margin-top:20px">${timerHtml(4)}<div></div></div>
+          ${st.categories.length < 2 ? '<p class="err">Pick at least 2 categories for the Tile Board.</p>' : `<p class="small" style="margin-top:12px">Board: ${cols} categories × 5 tiles = ${cols * 5} tiles worth 100 to 500 points${st.categories.length > 6 ? ' (6 of your categories are picked at random)' : ''}. Correct answers earn the tile's points, plus a speed bonus of 50/40/30/20/10. The fastest correct player picks the next tile.</p>`}`;
+      } else {
+        steps += `
+          <div class="grid2" style="margin-top:20px">
+            <div><h3>4 · Round length</h3><div class="seg">${[20, 40, 60].map((n) => `<button class="${st.length === n ? 'sel' : ''}" data-action="set-length" data-n="${n}">${n} Qs</button>`).join('')}</div></div>
+            ${timerHtml(5)}
+          </div>
+          ${short ? `<p class="err">Selected categories hold ${avail} questions. Add more categories for a ${st.length}-question round.</p>` : `<p class="small" style="margin-top:12px">${st.categories.length} categories · ${avail} questions available · ${st.timer ? st.timer + ' seconds per question' : 'no timer, you reveal when ready'}</p>`}`;
+      }
+    }
     return `
       <div class="host-lobby">
         <section class="card">
-          <h3>1 · Game type</h3>
-          <div class="mode-cards">${modes.map((m) => `<button class="mode-card ${m.id === st.mode ? 'sel' : ''}" data-action="set-mode" data-mode="${m.id}"><div class="e">${m.emoji}</div><div class="n">${esc(m.name)}</div><div class="t">${esc(m.tagline)}</div></button>`).join('')}</div>
-          <div class="row between" style="margin-top:20px"><h3 style="margin:0">2 · Categories</h3><span class="small"><button class="link-btn" data-action="cats-all">All</button> · <button class="link-btn" data-action="cats-none">None</button></span></div>
-          <div class="cats" style="margin-top:10px">${mode.categories.map((c) => `<button class="cat ${st.categories.includes(c.id) ? 'sel' : ''}" data-action="toggle-cat" data-id="${c.id}"><span>${c.emoji}</span>${esc(c.name)}<span class="chk">${st.categories.includes(c.id) ? '✓' : ''}</span></button>`).join('')}</div>
-          <div class="grid2" style="margin-top:20px">
-            <div><h3>3 · Round length</h3><div class="seg">${[20, 40, 60].map((n) => `<button class="${st.length === n ? 'sel' : ''}" data-action="set-length" data-n="${n}">${n} Qs</button>`).join('')}</div></div>
-            <div><h3>4 · Timer</h3><div class="seg">${[0, 10, 15, 20, 30, 45].map((n) => `<button class="${st.timer === n ? 'sel' : ''}" data-action="set-timer" data-n="${n}">${n ? n + 's' : 'Off'}</button>`).join('')}</div></div>
-          </div>
-          ${short ? `<p class="err">Selected categories hold ${avail} questions. Add ${Math.ceil((st.length - avail) / 20)} more categor${Math.ceil((st.length - avail) / 20) > 1 ? 'ies' : 'y'} for a ${st.length}-question round.</p>` : `<p class="small" style="margin-top:12px">${st.categories.length} categories · ${avail} questions available · ${st.timer ? st.timer + ' seconds per question' : 'no timer, you reveal when ready'}</p>`}
+          <h3>1 · Game style</h3>
+          <div class="mode-cards">${Object.entries(STYLE_INFO).map(([id, m]) => `<button class="mode-card ${id === style ? 'sel' : ''}" data-action="set-style" data-style="${id}"><div class="e">${m.emoji}</div><div class="n">${m.name}</div><div class="t">${m.t}</div></button>`).join('')}</div>
+          ${steps}
           <div class="row between" style="margin-top:14px">
             <div class="row"><button class="switch ${st.teamMode ? 'on' : ''}" data-action="toggle-teams" aria-label="Team mode"></button><div><b>Team mode</b><div class="small">Players' points add up for their team</div></div></div>
             ${st.teamMode ? `<div class="seg">${[2, 3, 4].map((n) => `<button class="${st.teamCount === n ? 'sel' : ''}" data-action="set-teams" data-n="${n}">${n} teams</button>`).join('')}</div>` : ''}
@@ -265,7 +318,7 @@
           </div>
           <div class="row between" style="margin-top:18px"><h3 style="margin:0">Players</h3><span class="pill">${s.players.length} / 20</span></div>
           ${playersHtml}
-          <button class="btn pink big block" style="margin-top:18px" data-action="start" ${!s.players.length || short || !st.categories.length ? 'disabled' : ''}>Start the game ▶</button>
+          <button class="btn pink big block" style="margin-top:18px" data-action="start" ${!s.players.length || cantStart ? 'disabled' : ''}>Start the game ▶</button>
           <div class="err" id="start-err"></div>
         </section>
       </div>`;
@@ -276,9 +329,15 @@
   }
 
   function countdownView(s) {
-    return `<div class="center-stage"><div><h3>${esc(s.modeName)} · ${s.total} questions${s.settings.teamMode ? ' · Team mode' : ''}</h3><div class="count-num" id="count-num">3</div><h2>Get ready!</h2></div></div>`;
+    return `<div class="center-stage"><div><h3>${esc(roundLabel(s))}${s.settings.teamMode ? ' · Team mode' : ''}</h3><div class="count-num" id="count-num">3</div><h2>Get ready!</h2></div></div>`;
   }
 
+  function roundLabel(s) {
+    const st = s.settings;
+    if (st.style === 'race') return `Puzzle Race · ${s.total || st.raceLevels} levels · ${KIND_INFO[st.raceKind].replace(/^\S+ /, '')}`;
+    if (st.style === 'board') return `Tile Board · ${s.modeName}${s.total ? ` · ${s.total} tiles` : ''}`;
+    return `${s.modeName} · ${s.total || st.length} questions`;
+  }
   function timerRing() {
     return `<div class="timer" data-timer><svg viewBox="0 0 74 74"><circle class="track" cx="37" cy="37" r="32" fill="none" stroke-width="7"/><circle class="bar" cx="37" cy="37" r="32" fill="none" stroke-width="7" stroke-dasharray="201" stroke-dashoffset="0"/></svg><div class="num"></div></div>`;
   }
@@ -306,13 +365,114 @@
           <div class="card"><h3>${s.lastResults.timeUp ? '⏰ Time\'s up! ' : ''}Fastest correct</h3><div class="rank-list">${fastest.map((r, i) => { const p = byId[r.id]; return p ? `<div class="rank-item" style="animation-delay:${i * 80}ms"><span class="pos">${ordinal(r.place)}</span>${avatarSVG(p.avatar, p.color, 32)}${esc(p.name)}<span class="small">${(r.ms / 1000).toFixed(1)}s</span><span class="sc gain">+${r.gain}</span></div>` : ''; }).join('') || '<div class="empty">Nobody got this one! 😅</div>'}</div></div>
           ${teamPanel || `<div class="card"><h3>Leaderboard</h3><div class="rank-list">${board.map((p, i) => `<div class="rank-item" style="animation-delay:${i * 60}ms"><span class="pos">${i + 1}</span>${avatarSVG(p.avatar, p.color, 32)}${esc(p.name)}${gains[p.id] ? `<span class="gain">+${gains[p.id]}</span>` : ''}<span class="sc">${p.score}</span></div>`).join('')}</div></div>`}
         </div>
-        <div class="host-bar"><button class="btn ghost" data-action="end">End game</button><button class="btn pink big" data-action="next">${s.qIndex + 1 >= s.total ? 'Final results 🏆' : 'Next question →'}</button></div>`;
+        <div class="host-bar"><button class="btn ghost" data-action="end">End game</button><button class="btn pink big" data-action="next">${nextLabel(s)}</button></div>`;
     }
     return `
-      <div class="q-head"><span class="tag">${q.categoryEmoji} ${esc(q.category)}</span><span class="tag">Question ${s.qIndex + 1} of ${s.total}</span>${!revealed && s.deadline ? timerRing() : s.deadline || s.settings.timer ? '<div class="timer"></div>' : ''}</div>
+      <div class="q-head"><span class="tag">${q.categoryEmoji} ${esc(q.category)}</span>${q.value ? `<span class="tag tb-val">🎯 ${q.value} pts</span>` : ''}<span class="tag">${q.value ? `Tile ${s.qIndex} of ${s.total}` : `Question ${s.qIndex + 1} of ${s.total}`}</span>${!revealed && s.deadline ? timerRing() : s.deadline || s.settings.timer ? '<div class="timer"></div>' : ''}</div>
       <div class="q-text">${esc(q.text)}</div>
       <div class="answers ${revealed ? 'revealed' : ''}">${tiles}</div>
       ${lower}`;
+  }
+
+  function nextLabel(s) {
+    if (s.settings.style === 'board') return s.board && s.board.left ? 'Back to the board →' : 'Final results 🏆';
+    if (s.qIndex + 1 >= s.total) return 'Final results 🏆';
+    return s.settings.style === 'race' ? 'Next level →' : 'Next question →';
+  }
+
+  // ---------- Tile Board
+  function boardGrid(s, canPick) {
+    const cols = s.board.cols;
+    return `<div class="tb" style="grid-template-columns:repeat(${cols.length},1fr)">
+      ${cols.map((c, i) => `<div class="tb-head tc${i}"><span class="e">${c.emoji}</span><span>${esc(c.name)}</span></div>`).join('')}
+      ${[0, 1, 2, 3, 4].map((r) => cols.map((c, i) => { const t = c.tiles[r]; return `<button class="tb-tile tc${i} ${t.used ? 'used' : ''}" ${t.used || !canPick ? 'disabled' : ''} data-action="pick-tile" data-col="${i}" data-row="${r}">${t.used ? '' : `${t.value}<small>pts</small>`}</button>`; }).join('')).join('')}
+    </div>`;
+  }
+  function boardView(s, isHost) {
+    const picker = s.players.find((p) => p.id === s.picker);
+    const mine = !isHost && me && s.picker === me.id;
+    let head;
+    if (isHost) head = picker ? `<div class="tb-turn">${avatarSVG(picker.avatar, picker.color, 44)}<div><b>${esc(picker.name)}</b> picks the next tile on their phone<div class="small">Or click any tile to pick for them.</div></div></div>` : `<div class="tb-turn"><div><b>Pick a tile</b> to play it<div class="small">The fastest correct player picks next.</div></div></div>`;
+    else head = mine ? `<div class="tb-turn mine"><div><b>🎯 Your pick!</b> Tap a tile to play it.</div></div>` : `<div class="tb-turn">${picker ? avatarSVG(picker.avatar, picker.color, 40) : ''}<div>${picker ? `<b>${esc(picker.name)}</b> is choosing a tile…` : 'The host is choosing a tile…'}</div></div>`;
+    const mineBar = !isHost ? scoreBar(s, s.players.find((p) => p.id === me?.id)) : '';
+    const hostBar = isHost ? `<div class="host-bar"><span class="pill">${s.board.left} tiles left</span><button class="btn ghost" data-action="end">End game</button></div>` : '';
+    return `<section class="${isHost ? '' : 'player-view'}">${head}${boardGrid(s, isHost || mine)}${hostBar}${mineBar}</section>`;
+  }
+
+  // ---------- Puzzle Race
+  function puzzleHead(s) {
+    const L = s.puzzle;
+    return `<div class="q-head"><span class="tag">🧩 Level ${L.index + 1} of ${s.total}</span><span class="tag">${L.n} tiles · ${KIND_INFO[L.kind]}</span>`;
+  }
+  function hostPuzzle(s) {
+    const L = s.puzzle;
+    const revealed = s.phase === 'reveal';
+    const url = Puzzle.picture(L);
+    if (!revealed) {
+      const done = s.players.filter((p) => p.answered).length;
+      const live = s.players.filter((p) => p.connected).length;
+      const list = [...s.players].sort((a, b) => (b.progress || 0) - (a.progress || 0)).map((p) => `<div class="rank-item">${avatarSVG(p.avatar, p.color, 30)}<span style="min-width:90px">${esc(p.name)}</span><div class="pbar"><div style="width:${Math.round((p.progress || 0) * 100)}%"></div></div>${p.answered ? '<span class="gain">✓ Solved</span>' : `<span class="small">${Math.round((p.progress || 0) * 100)}%</span>`}</div>`).join('');
+      return `${puzzleHead(s)}${s.deadline ? timerRing() : ''}</div>
+        <div class="pz-host">
+          <div class="card" style="text-align:center"><h3>${esc(L.picture.name)}</h3><img class="pz-preview" src="${url}" alt="Puzzle picture" style="aspect-ratio:${L.cols}/${L.rows}" /><p class="small">${esc(Puzzle.KIND_HELP[L.kind])}</p></div>
+          <div class="card"><h3>Race progress</h3><div class="rank-list">${list}</div></div>
+        </div>
+        <div class="host-bar"><span class="pill">🧩 ${done} / ${live} solved</span><div class="row"><button class="btn ghost" data-action="end">End game</button><button class="btn" data-action="reveal">End level</button></div></div>`;
+    }
+    return `${puzzleHead(s)}</div>
+      <div class="pz-host"><div class="card" style="text-align:center"><h3>${esc(L.picture.name)}</h3><img class="pz-preview" src="${url}" alt="Puzzle picture" style="aspect-ratio:${L.cols}/${L.rows}" /></div>${revealPanels(s, true)}</div>
+      <div class="host-bar"><button class="btn ghost" data-action="end">End game</button><button class="btn pink big" data-action="next">${nextLabel(s)}</button></div>`;
+  }
+  function revealPanels(s, isPuzzle) {
+    const byId = Object.fromEntries(s.players.map((p) => [p.id, p]));
+    const fastest = s.lastResults.results.filter((r) => r.correct).sort((a, b) => a.place - b.place).slice(0, 5);
+    const board = [...s.players].sort((a, b) => b.score - a.score).slice(0, 8);
+    const gains = Object.fromEntries(s.lastResults.results.map((r) => [r.id, r.gain]));
+    const teamPanel = s.settings.teamMode ? `<div class="card"><h3>Team standings</h3><div class="rank-list">${[...s.teams].sort((a, b) => b.score - a.score).map((t, i) => `<div class="rank-item" style="animation-delay:${i * 60}ms"><span class="pos">${i + 1}</span><span class="team-dot" style="background:${t.color}"></span>${esc(t.name)}<span class="sc">${t.score}</span></div>`).join('')}</div></div>` : '';
+    return `<div class="reveal-col">
+      <div class="card"><h3>${s.lastResults.timeUp ? '⏰ Time\'s up! ' : ''}${isPuzzle ? 'Fastest solvers' : 'Fastest correct'}</h3><div class="rank-list">${fastest.map((r, i) => { const p = byId[r.id]; return p ? `<div class="rank-item" style="animation-delay:${i * 80}ms"><span class="pos">${ordinal(r.place)}</span>${avatarSVG(p.avatar, p.color, 32)}${esc(p.name)}<span class="small">${(r.ms / 1000).toFixed(1)}s</span><span class="sc gain">+${r.gain}</span></div>` : ''; }).join('') || `<div class="empty">${isPuzzle ? 'Nobody finished this one! 😅' : 'Nobody got this one! 😅'}</div>`}</div></div>
+      ${teamPanel || `<div class="card"><h3>Leaderboard</h3><div class="rank-list">${board.map((p, i) => `<div class="rank-item" style="animation-delay:${i * 60}ms"><span class="pos">${i + 1}</span>${avatarSVG(p.avatar, p.color, 32)}${esc(p.name)}${gains[p.id] ? `<span class="gain">+${gains[p.id]}</span>` : ''}<span class="sc">${p.score}</span></div>`).join('')}</div></div>`}
+    </div>`;
+  }
+  function playerPuzzle(s) {
+    const L = s.puzzle;
+    const mine = s.players.find((p) => p.id === me?.id);
+    return `<section class="player-view">${puzzleHead(s)}</div>
+      ${s.deadline ? '<div class="timebar" data-timebar><div style="width:100%"></div></div>' : ''}
+      <p class="small pz-help">${esc(Puzzle.KIND_HELP[L.kind])}</p>
+      <div id="pz-root"></div>
+      <p class="pz-status" id="pz-status">${puzzleStatus(s)}</p>
+      ${scoreBar(s, mine)}</section>`;
+  }
+  function puzzleStatus(s) {
+    const done = s.players.filter((p) => p.answered).length;
+    if (me?.solved) return `🎉 Solved! Waiting for the others… (${done} of ${s.players.length} finished)`;
+    return done ? `${done} player${done > 1 ? 's have' : ' has'} finished!` : 'Go go go!';
+  }
+  function updatePuzzleStatus(s) {
+    const el = document.getElementById('pz-status');
+    if (el) el.textContent = puzzleStatus(s);
+  }
+  function mountPuzzle(s) {
+    if (pz) pz.destroy();
+    const level = s.puzzle.index;
+    pzSent = 0;
+    pz = Puzzle.mount(document.getElementById('pz-root'), s.puzzle, {
+      progress(v) {
+        // send progress at most every 400ms
+        clearTimeout(pzTimer);
+        const wait = Math.max(0, 400 - (Date.now() - pzSent));
+        pzTimer = setTimeout(() => { pzSent = Date.now(); socket.emit('player:progress', { level, progress: v }); }, wait);
+      },
+      solve(arrangement) {
+        clearTimeout(pzTimer);
+        socket.emit('player:solve', { level, arrangement });
+        me = { ...(me || {}), solved: true };
+        Sound.play('correct');
+        if (navigator.vibrate) navigator.vibrate([40, 60, 40]);
+        updatePuzzleStatus(state);
+      },
+    }, { solved: !!me?.solved });
   }
 
   // ---------- Player views
@@ -322,7 +482,7 @@
       const teamPick = s.settings.teamMode ? `<h3 style="margin-top:20px">Your team</h3><div class="teams">${s.teams.map((t) => `<button class="team-col" style="--c:${t.color};cursor:pointer;color:var(--text);font:inherit;border-left:0;border-right:0;border-bottom:0;${mine?.team === t.id ? 'outline:3px solid ' + t.color : ''}" data-action="pick-team" data-team="${t.id}"><div class="tn"><span>${esc(t.name)}</span><span>${t.members}</span></div>${mine?.team === t.id ? '<b>✓ You\'re on this team</b>' : '<span class="small">Tap to switch</span>'}</button>`).join('')}</div>` : '';
       return `<section class="card player-view" style="max-width:640px;margin:0 auto">
         <div class="waiting">${mine ? avatarSVG(mine.avatar, mine.color, 110) : ''}<h2 style="margin-top:12px">You're in, ${esc(mine?.name || '')}!</h2><p>Waiting for the host to start the game</p><div class="dots"><span></span><span></span><span></span></div></div>
-        <p class="small" style="text-align:center">${esc(s.modeName)} · ${s.settings.length} questions · ${s.settings.timer ? s.settings.timer + 's timer' : 'no timer'}</p>
+        <p class="small" style="text-align:center">${esc(roundLabel(s))}${s.settings.style !== 'race' ? ` · ${s.settings.timer ? s.settings.timer + 's timer' : 'no timer'}` : ''}</p>
         ${teamPick}
         <h3 style="margin-top:20px">In the room (${s.players.length})</h3>
         <div class="players">${s.players.map((p) => `<span class="chip ${p.connected ? '' : 'off'}">${avatarSVG(p.avatar, p.color, 30)}${esc(p.name)}</span>`).join('')}</div>
@@ -330,7 +490,10 @@
     }
     if (s.phase === 'countdown') return countdownView(s);
     if (s.phase === 'final') return finalView(s, false);
+    if (s.phase === 'board') return boardView(s, false);
+    if (s.phase === 'reveal' && s.puzzle) return playerPuzzleReveal(s, mine);
     const q = s.question;
+    if (!q) return '';
     const revealed = s.phase === 'reveal';
     const myAns = me?.answer ?? null;
     const locked = myAns !== null;
@@ -341,7 +504,7 @@
       if (revealed && myAns === i && i !== q.answer) cls.push('wrong');
       return `<button class="ans ${cls.join(' ')}" data-action="answer" data-i="${i}" ${locked || revealed ? 'disabled' : ''}><span class="shape">${SHAPES[i]}</span><span>${esc(c)}</span></button>`;
     }).join('');
-    const header = `<div class="q-head"><span class="tag">${q.categoryEmoji} ${esc(q.category)}</span><span class="tag">${s.qIndex + 1} / ${s.total}</span></div>`;
+    const header = `<div class="q-head"><span class="tag">${q.categoryEmoji} ${esc(q.category)}</span><span class="tag">${q.value ? `🎯 ${q.value} pts` : `${s.qIndex + 1} / ${s.total}`}</span></div>`;
     if (!revealed) {
       return `<section class="player-view">${header}
         ${s.deadline ? '<div class="timebar" data-timebar><div style="width:100%"></div></div>' : ''}
@@ -354,7 +517,7 @@
     const correctText = q.choices[q.answer];
     let card;
     if (!r) card = `<div class="result-card none"><div class="big">⏰</div><h2>${s.lastResults.timeUp ? "Time's up!" : 'No answer'}</h2><p>You didn't answer this one.</p></div>`;
-    else if (r.correct) card = `<div class="result-card good"><div class="big">🎉 Correct!</div><h2>+${r.gain} points</h2><p>You were the ${ordinal(r.place)} correct answer${r.place <= 5 ? ` (+1 correct, +${r.gain - 1} speed bonus)` : ' (+1 correct)'}</p></div>`;
+    else if (r.correct) card = `<div class="result-card good"><div class="big">🎉 Correct!</div><h2>+${r.gain} points</h2><p>You were the ${ordinal(r.place)} correct answer (+${r.base} ${q.value ? 'tile points' : 'correct'}${r.bonus ? `, +${r.bonus} speed bonus` : ''})</p></div>`;
     else card = `<div class="result-card bad"><div class="big">😬 Not quite</div><h2>+0 points</h2><p>${s.lastResults.timeUp ? "Time's up! " : ''}Better luck on the next one.</p></div>`;
     const compare = `<div class="compare">
       <div class="line yours ${r ? (r.correct ? 'right' : 'wrong') : ''}"><span class="k">Your answer</span><span class="v">${myAns !== null ? `${SHAPES[myAns]} ${esc(q.choices[myAns])}` : '—'}</span><span style="margin-left:auto;font-size:22px">${r ? (r.correct ? '✅' : '❌') : ''}</span></div>
@@ -364,6 +527,16 @@
       ${compare}
       ${scoreBar(s, mine)}
       <p class="small" style="text-align:center;margin-top:14px">Waiting for the host to start the next question…</p></section>`;
+  }
+  function playerPuzzleReveal(s, mine) {
+    const r = s.lastResults.results.find((x) => x.id === me?.id);
+    let card;
+    if (r && r.correct) card = `<div class="result-card good"><div class="big">🧩 Solved!</div><h2>+${r.gain} points</h2><p>You finished ${ordinal(r.place)} in ${(r.ms / 1000).toFixed(1)}s (+1 solved${r.bonus ? `, +${r.bonus} speed bonus` : ''})</p></div>`;
+    else card = `<div class="result-card ${r ? 'bad' : 'none'}"><div class="big">⏰ ${s.lastResults.timeUp ? "Time's up!" : 'Level over'}</div><h2>+0 points</h2><p>You got ${Math.round((r?.progress || 0) * 100)}% of the way there. Next one!</p></div>`;
+    return `<section class="player-view">${puzzleHead(s)}</div>${card}
+      <img class="pz-preview" src="${Puzzle.picture(s.puzzle)}" alt="" style="aspect-ratio:${s.puzzle.cols}/${s.puzzle.rows};max-height:34vh" />
+      ${scoreBar(s, mine)}
+      <p class="small" style="text-align:center;margin-top:14px">Waiting for the host to start the next level…</p></section>`;
   }
   function scoreBar(s, mine) {
     if (!mine) return '';
@@ -424,7 +597,18 @@
         send({ categories: st.categories.includes(id) ? st.categories.filter((x) => x !== id) : [...st.categories, id] });
         break;
       }
-      case 'cats-all': send({ categories: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] }); break;
+      case 'cats-all': send({ categories: (modes.find((m) => m.id === st.mode)?.categories || []).map((c) => c.id) }); break;
+      case 'set-style': send({ style: el.dataset.style }); break;
+      case 'set-race-kind': send({ raceKind: el.dataset.v }); break;
+      case 'set-race-levels': send({ raceLevels: +el.dataset.v }); break;
+      case 'set-race-theme': send({ raceTheme: el.dataset.v }); break;
+      case 'set-race-timer': send({ raceTimer: el.dataset.v }); break;
+      case 'pick-tile': {
+        const pick = { col: +el.dataset.col, row: +el.dataset.row };
+        if (role === 'host') socket.emit('host:pick', pick); else socket.emit('player:pick', pick);
+        Sound.play('lock');
+        break;
+      }
       case 'cats-none': send({ categories: [] }); break;
       case 'set-length': send({ length: +el.dataset.n }); break;
       case 'set-timer': send({ timer: +el.dataset.n }); break;
