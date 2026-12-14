@@ -65,6 +65,13 @@
     onTransition(prev, s);
     render();
   });
+  // The server tells the host which questions have been shown, so they don't repeat in later games
+  socket.on('seen', ({ key, ids } = {}) => {
+    if (role !== 'host' || typeof key !== 'string' || !Array.isArray(ids)) return;
+    const all = ls.get('qb-seen', {});
+    all[key] = ids;
+    ls.set('qb-seen', all);
+  });
   socket.on('me', (m) => { me = m; if (role === 'player') render(); });
   socket.on('kicked', () => { ls.del('qb-player'); role = null; state = null; toast('The host removed you from the room.'); render(); });
 
@@ -320,6 +327,7 @@
           ${playersHtml}
           <button class="btn pink big block" style="margin-top:18px" data-action="start" ${!s.players.length || cantStart ? 'disabled' : ''}>Start the game ▶</button>
           <div class="err" id="start-err"></div>
+          ${style !== 'race' ? `<div class="small" style="margin-top:10px;text-align:center">No repeats: questions this screen has shown come back only after the whole category is used up. <button class="link-btn" data-action="reset-seen">Reset question history</button></div>` : ''}
         </section>
       </div>`;
   }
@@ -622,7 +630,8 @@
       }
       case 'kick': e.stopPropagation(); socket.emit('host:kick', { id: el.dataset.id }); break;
       case 'copy-link': navigator.clipboard?.writeText(el.dataset.url).then(() => toast('Join link copied!')); break;
-      case 'start': socket.emit('host:start', {}, (res) => { if (!res.ok) { const er = document.getElementById('start-err'); if (er) er.textContent = res.error; } }); break;
+      case 'reset-seen': ls.del('qb-seen'); toast('Question history cleared. Every question is fresh again.'); break;
+      case 'start': socket.emit('host:start', { seen: ls.get('qb-seen', {}) }, (res) => { if (!res.ok) { const er = document.getElementById('start-err'); if (er) er.textContent = res.error; } }); break;
       case 'reveal': socket.emit('host:reveal'); break;
       case 'next': socket.emit('host:next'); break;
       case 'end': socket.emit('host:end'); break;
