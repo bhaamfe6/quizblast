@@ -91,16 +91,66 @@ function toQuestion(mode, cat, q) {
     answer: choices.indexOf(correct),
     category: mode.categories[cat].name,
     categoryEmoji: mode.categories[cat].emoji,
+    seenKey: seenKeyOf(mode, cat),
+    qid: qidOf(mode.categories[cat], q),
   };
 }
 // Some categories (word scrambles, missing vowels) generate fresh puzzles every round
 const poolOf = (c) => (typeof c.make === 'function' ? c.make() : c.questions);
 
-function buildRound(modeId, categoryIds, count) {
+// ---- No-repeat question history ----
+// The host's browser remembers which questions it has already shown (localStorage) and sends
+// that list when a game starts, so history survives server restarts (Render free tier).
+// Each category is used up completely before any of its questions comes back.
+const MODE_ID = new Map(Object.entries(MODES).map(([id, m]) => [m, id]));
+const seenKeyOf = (mode, cat) => `${MODE_ID.get(mode)}:${mode.categories[cat].name}`;
+// Short stable id: generated puzzles change their wording each round, so they are keyed by the answer
+function qidOf(c, q) {
+  const s = typeof c.make === 'function' ? q[1] : q[0];
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(36);
+}
+// Accepts the host's saved history, keeping only well-formed entries
+function cleanSeen(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw).slice(0, 500)) {
+    if (typeof k === 'string' && k.length <= 80 && Array.isArray(v)) {
+      out[k] = new Set(v.filter((x) => typeof x === 'string' && x.length <= 12).slice(0, 5000));
+    }
+  }
+  return out;
+}
+// Unseen questions first (shuffled), then the already-seen ones (shuffled) only if the unseen run out
+function freshFirst(mode, i, seen) {
+  const c = mode.categories[i];
+  const set = seen[seenKeyOf(mode, i)] || new Set();
+  const all = poolOf(c);
+  const fresh = all.filter((q) => !set.has(qidOf(c, q)));
+  const used = all.filter((q) => set.has(qidOf(c, q)));
+  return [...shuffle(fresh), ...shuffle(used)];
+}
+// Called whenever a question goes on screen
+function markSeen(room, q) {
+  if (!q || !q.seenKey) return;
+  const key = q.seenKey;
+  room.shownThisGame[key] = room.shownThisGame[key] || new Set();
+  let set = room.seen[key] || new Set();
+  // Every question in this category has now been seen: start a new cycle,
+  // counting only what this game has already shown so those don't come right back
+  if (set.has(q.qid)) set = new Set(room.shownThisGame[key]);
+  set.add(q.qid);
+  room.shownThisGame[key].add(q.qid);
+  room.seen[key] = set;
+  io.to(room.hostSocket).emit('seen', { key, ids: [...set] });
+}
+
+function buildRound(modeId, categoryIds, count, seen = {}) {
   const mode = MODES[modeId];
   const cats = categoryIds.map((i) => ({ i, c: mode.categories[i] })).filter((x) => x.c);
-  // Shuffle each category, then interleave so the round mixes categories evenly.
-  const pools = cats.map(({ i, c }) => shuffle(poolOf(c)).map((q) => ({ q, cat: i })));
+  // Order each category fresh-first, then interleave so the round mixes categories evenly.
+  const pools = cats.map(({ i }) => freshFirst(mode, i, seen).map((q) => ({ q, cat: i })));
   const out = [];
   let k = 0;
   while (out.length < count && pools.some((p) => p.length)) {
@@ -112,12 +162,12 @@ function buildRound(modeId, categoryIds, count) {
 }
 
 // Tile Board: one column per category (up to 6), 5 tiles per column worth 100..500 points
-function buildBoard(modeId, categoryIds) {
+function buildBoard(modeId, categoryIds, seen = {}) {
   const mode = MODES[modeId];
   const picked = shuffle(categoryIds.filter((i) => mode.categories[i])).slice(0, BOARD_MAX_COLS).sort((a, b) => a - b);
   return {
     cols: picked.map((i) => {
-      const qs = shuffle(poolOf(mode.categories[i])).slice(0, BOARD_VALUES.length);
+      const qs = freshFirst(mode, i, seen).slice(0, BOARD_VALUES.length);
       return {
         name: mode.categories[i].name,
         emoji: mode.categories[i].emoji,
@@ -199,6 +249,7 @@ function startQuestion(room) {
   clearTimeout(room.timer);
   room.phase = 'question';
   room.qStart = Date.now();
+  markSeen(room, room.current);
   for (const p of room.players.values()) resetRound(p);
   const secs = room.settings.timer;
   room.timeTotal = secs ? secs * 1000 : null;
@@ -337,7 +388,7 @@ io.on('connection', (socket) => {
         style: 'classic', mode: 'office', categories: MODES.office.categories.map((_, i) => i), length: 20, timer: 20, teamMode: false, teamCount: 2,
         raceKind: 'mix', raceLevels: 4, raceTheme: 'everyday', raceTimer: 'auto',
       },
-      lastResults: null, createdAt: Date.now(),
+      lastResults: null, createdAt: Date.now(), seen: {}, shownThisGame: {},
     };
     rooms.set(code, room);
     socket.join(code);
@@ -396,27 +447,28 @@ io.on('connection', (socket) => {
     broadcast(ctx.room);
   });
 
-  socket.on('host:start', (_, cb) => {
+  socket.on('host:start', ({ seen } = {}, cb) => {
     if (!isHost()) return;
     const room = ctx.room;
     const st = room.settings;
     if (room.phase !== 'lobby') return cb?.({ ok: false, error: 'The game already started.' });
     if (!room.players.size) return cb?.({ ok: false, error: 'Wait for at least one player to join.' });
     room.board = null; room.levels = null; room.level = null; room.current = null; room.questions = []; room.picker = null;
+    room.seen = cleanSeen(seen); room.shownThisGame = {};
     if (st.style === 'race') {
       room.levels = makeLevels({ kind: st.raceKind, count: st.raceLevels, theme: st.raceTheme });
     } else {
       if (!st.categories.length) return cb?.({ ok: false, error: 'Pick at least one category.' });
       if (st.style === 'board') {
         if (st.categories.length < 2) return cb?.({ ok: false, error: 'Pick at least 2 categories for the Tile Board.' });
-        room.board = buildBoard(st.mode, st.categories);
+        room.board = buildBoard(st.mode, st.categories, room.seen);
         // A random player picks the first tile
         const live = [...room.players.values()].filter((p) => p.connected);
         room.picker = live.length ? live[Math.floor(Math.random() * live.length)].id : null;
       } else {
         const available = st.categories.reduce((s, i) => s + MODES[st.mode].categories[i].questions.length, 0);
         if (available < st.length) return cb?.({ ok: false, error: `Those categories hold ${available} questions. Pick more categories for a ${st.length}-question round.` });
-        room.questions = buildRound(st.mode, st.categories, st.length);
+        room.questions = buildRound(st.mode, st.categories, st.length, room.seen);
         room.current = room.questions[0];
       }
     }

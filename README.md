@@ -16,7 +16,8 @@ The host runs the game on a big screen (or shares their screen on Zoom/Teams/Mee
   - 💼 Office Ice Breaker: geography, movies & TV, music, food, science, tech, sports, history, business, language
   - 🎈 Family Fun: animals, animated movies, space, storybooks, food, our planet, games & toys, human body, inventions, holidays
   - 🍸 Adult Game Night: cocktails, 90s, 2000s, movie quotes, binge TV, chart toppers, celebrity scoop, love & dating, internet & memes, wild history (cheeky, not explicit)
-- **Rounds of 20, 40 or 60 questions.** Each category holds 20 questions, so pick 1+ categories for 20, 2+ for 40, 3+ for 60. Questions are mixed evenly across the categories you pick.
+- **Rounds of 20, 40 or 60 questions.** Each category holds about 40 questions, so 1 category covers a 20- or 40-question round and 2+ cover 60. Questions are mixed evenly across the categories you pick.
+- **No repeats.** The host's browser remembers which questions it has shown (saved in that browser, so it survives server restarts). A category only starts repeating after every question in it has been used, then it reshuffles. The lobby has a "Reset question history" link.
 - **Optional timer:** off, 10, 15, 20, 30 or 45 seconds. With the timer off, the host reveals when ready (or it reveals as soon as everyone has answered).
 - **Character avatars:** 12 characters × 8 colors.
 - **Answers lock in** the moment a player taps, and their choice is highlighted.
@@ -56,6 +57,7 @@ Note: rooms live in memory on one server, so run a single instance.
 ## Customize
 
 - **Questions:** edit `questions/office.js`, `questions/family.js`, `questions/adult.js`, `questions/puzzles.js`, `questions/holiday.js`.
+  Extra questions live in `questions/more/<pack>.js`, listed under the category's exact name; they are added to that category when the server starts.
   Each question is `['Question?', 'Correct answer', 'Wrong 1', 'Wrong 2', 'Wrong 3']`; answers are shuffled each game.
   Add more than 20 per category and bigger rounds from fewer categories just work.
 - **Your own music / buzzer:** drop `music.mp3` and/or `buzzer.mp3` into `public/audio/`. They replace the built-in sounds automatically.

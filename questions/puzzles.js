@@ -26,6 +26,14 @@ const SCRAMBLES = [
   ['RAINBOW', 'RAINING', 'RIBBONS', 'WINDOWS'], ['MAGNET', 'GARNET', 'MAGPIE', 'MANTEL'],
   ['SPIDER', 'SLIDER', 'SPIKED', 'SPICED'], ['POTATO', 'TOMATO', 'POTION', 'PATIOS'],
   ['GUITAR', 'GUTTER', 'GRATIS', 'GAITER'],
+  ['DRAGON', 'GARDEN', 'DANGER', 'WAGON'], ['PENCIL', 'PENNIES', 'SPLICE', 'POLICE'],
+  ['TOMATO', 'POTATO', 'TOMBOY', 'AUTUMN'], ['BUCKET', 'BASKET', 'POCKET', 'BUTLER'],
+  ['CARROT', 'PARROT', 'CARTON', 'CARPET'], ['HOCKEY', 'JOCKEY', 'HONKED', 'CHOKER'],
+  ['FOREST', 'FORMAL', 'FASTER', 'FROSTY'], ['WIZARD', 'LIZARD', 'BLIZZARD', 'WIZENED'],
+  ['COOKIE', 'ROOKIE', 'COOKED', 'CUCKOO'], ['SUMMER', 'SIMMER', 'HAMMER', 'SUMMIT'],
+  ['ISLAND', 'ICELAND', 'INLAND', 'SALAD'], ['BALLOON', 'BABOON', 'SALOON', 'BILLION'],
+  ['TEACHER', 'TEACUPS', 'PREACHER', 'BEACHES'], ['DOLPHIN', 'DOLLAR', 'PHANTOM', 'ORPHAN'],
+  ['PUMPKIN', 'NAPKIN', 'BUMPING', 'MUFFIN'],
 ];
 const makeScrambles = () => SCRAMBLES.map(([w, ...wrong]) => [`Unscramble the word:  ${shuffleStr(w)}`, w, ...wrong]);
 
@@ -33,6 +41,8 @@ const VOWEL_GROUPS = [
   ['Animals', ['ELEPHANT', 'GIRAFFE', 'KANGAROO', 'PENGUIN', 'OCTOPUS', 'CROCODILE', 'BUTTERFLY', 'CHEETAH']],
   ['Fruits & veggies', ['PINEAPPLE', 'BLUEBERRY', 'WATERMELON', 'BROCCOLI', 'AVOCADO', 'CUCUMBER', 'STRAWBERRY', 'POMEGRANATE']],
   ['Countries', ['AUSTRALIA', 'MEXICO', 'JAPAN', 'BRAZIL', 'PORTUGAL', 'NIGERIA', 'GERMANY', 'ICELAND']],
+  ['Instruments', ['TRUMPET', 'VIOLIN', 'UKULELE', 'HARMONICA', 'SAXOPHONE', 'TAMBOURINE', 'CLARINET', 'ACCORDION']],
+  ['Jobs', ['TEACHER', 'FIREFIGHTER', 'ASTRONAUT', 'DENTIST', 'PILOT', 'ENGINEER', 'MUSICIAN', 'VETERINARIAN']],
   ['Sports', ['BASKETBALL', 'VOLLEYBALL', 'FOOTBALL', 'SWIMMING', 'HOCKEY', 'TENNIS', 'BOWLING', 'SKATEBOARDING']],
 ];
 const pick3 = (arr, not) => arr.filter((x) => x !== not).sort(() => Math.random() - 0.5).slice(0, 3);
